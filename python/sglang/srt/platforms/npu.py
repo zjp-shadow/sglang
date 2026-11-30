@@ -133,6 +133,9 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def prefer_native_dtype_verify_logits(self) -> bool:
         return True
 
+    def skip_untracked_mamba_commit_on_cpu(self) -> bool:
+        return True
+
     def on_destroy_model_parallel(self) -> None:
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (
             destroy_mega_moe_buffers,
