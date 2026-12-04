@@ -129,8 +129,18 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
+_npu_fake_quant_compressed_kv = None
+_npu_fake_quant_compressed_kv_pair = None
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+
+    try:
+        from sgl_kernel_npu.operators.quant import (
+            fake_quant_compressed_kv as _npu_fake_quant_compressed_kv,
+            fake_quant_compressed_kv_pair as _npu_fake_quant_compressed_kv_pair,
+        )
+    except ImportError:
+        pass
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -1719,6 +1729,14 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
 
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if (
+        _is_npu
+        and _npu_fake_quant_compressed_kv is not None
+        and x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] % 16 == 0
+    ):
+        return _npu_fake_quant_compressed_kv(x)
     if not _fused_kv_fp4_supported(x, head_dim):
         return fake_quant_compressed_kv(x)
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
@@ -1731,6 +1749,26 @@ def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
         0,
         compressed_kv=True,
     ).view(x.shape)
+
+
+def _kv_fp4_round_trip_kv(
+    k: torch.Tensor, v: torch.Tensor, head_dim: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if (
+        _is_npu
+        and _npu_fake_quant_compressed_kv_pair is not None
+        and k.device.type == "npu"
+        and v.device.type == "npu"
+        and k.dtype == v.dtype
+        and k.dtype in (torch.bfloat16, torch.float16)
+        and k.ndim == 2
+        and v.ndim == 2
+        and k.shape[0] == v.shape[0]
+        and k.shape[1] % 16 == 0
+        and v.shape[1] % 16 == 0
+    ):
+        return _npu_fake_quant_compressed_kv_pair(k, v)
+    return _kv_fp4_round_trip(k, head_dim), _kv_fp4_round_trip(v, head_dim)
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -2257,8 +2295,7 @@ class Qwen4ExpAttentionDecoderLayer(
             forward_batch=forward_batch,
         )
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            k, v = _kv_fp4_round_trip_kv(k, v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
