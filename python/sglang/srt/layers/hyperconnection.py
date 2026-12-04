@@ -68,14 +68,28 @@ class GroupedGemmaRMSNorm(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _is_npu:
+        effective_group_size = (
+            self.group_size if self.group_size is not None else x.shape[-1]
+        )
+        if (
+            _is_npu
+            and x.ndim == 2
+            and effective_group_size > 0
+            and x.shape[1] > 0
+            and x.shape[1] % effective_group_size == 0
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
             from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
 
             return grouped_gemma_rmsnorm(
-                x, self.weight, self.group_size, self.variance_epsilon
+                x, self.weight, effective_group_size, self.variance_epsilon
             )
         if (
-            self._jit_group_size is not None
+            not _is_npu
+            and self._jit_group_size is not None
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
@@ -268,7 +282,18 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
+        if (
+            _is_npu
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and hyper_input_normed.ndim == 2
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous()
+            and self.input_mix_weight_down.weight.is_contiguous()
+            and self.input_mix_weight_up.weight.is_contiguous()
+        ):
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
             mixed_input = hc_mix(
@@ -279,7 +304,8 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             ).to(self.params_dtype)
         elif (
-            self._jit_mix_ok
+            not _is_npu
+            and self._jit_mix_ok
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and hyper_input_normed.shape[0] <= 24
@@ -365,8 +391,9 @@ class GatedResidual(nn.Module):
         if (
             _is_npu
             and next_norm is not None
-            and self.hc_count == 4
-            and self.hidden_size == 2560
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and hyper_input.ndim == 2
             and self.params_dtype == torch.bfloat16
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -436,7 +463,20 @@ class GatedResidual(nn.Module):
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
 
-        if _is_npu:
+        if (
+            _is_npu
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and hyper_input.ndim == 2
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.is_contiguous()
+        ):
             from sgl_kernel_npu.operators.hyper_conn import hc_combine
 
             return hc_combine(
@@ -449,7 +489,8 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
 
         if (
-            self._jit_combine_ok
+            not _is_npu
+            and self._jit_combine_ok
             and block_output.is_cuda
             and block_output.dtype in (torch.bfloat16, torch.float16)
             and hyper_input.dtype == block_output.dtype
