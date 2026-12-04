@@ -1005,6 +1005,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             projected_states_ba, _ = self.in_proj_ba(hs_bf16)
         return projected_states_qkvz, projected_states_ba
 
+    def _fused_npu_gdn_norm_act(self) -> Optional[str]:
+        """Return gate activation name when self.norm can be fused into NPU GDN kernels."""
+        norm_act = getattr(self.norm, "activation", "silu")
+        if (
+            self.norm.group_size is None
+            and getattr(self.norm, "norm_before_gate", True)
+            and norm_act in ("silu", "swish", "sigmoid")
+            and self.head_v_dim == 128
+        ):
+            return norm_act
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1057,12 +1069,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and projected_states_ba.is_contiguous()
         ):
             qkv_dim = (self.key_dim * 2 + self.value_dim) // self.attn_tp_size
-            mixed_qkv = (projected_states_qkvz, projected_states_ba)
+            fused_norm_act = self._fused_npu_gdn_norm_act()
+            if fused_norm_act is not None:
+                mixed_qkv = (
+                    projected_states_qkvz,
+                    projected_states_ba,
+                    self.norm.weight,
+                    self.norm.eps,
+                    fused_norm_act,
+                )
+                z = None
+            else:
+                mixed_qkv = (projected_states_qkvz, projected_states_ba)
+                z = projected_states_qkvz[:, qkv_dim:].reshape(
+                    projected_states_qkvz.shape[0], -1, self.head_v_dim
+                )
             a = projected_states_ba
             b = projected_states_ba
-            z = projected_states_qkvz[:, qkv_dim:].reshape(
-                projected_states_qkvz.shape[0], -1, self.head_v_dim
-            )
         elif use_fused_contiguous_unpack:
             if _is_cpu:
                 num_k_heads_tp = self.num_k_heads // self.attn_tp_size
@@ -1103,23 +1126,37 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 and getattr(self.norm, "activation", "silu") in ("silu", "swish")
                 and (self.head_v_dim & (self.head_v_dim - 1)) == 0
             )
-            if (
+            is_npu_fused_decode = (
                 forward_batch.forward_mode.is_decode()
                 and self.conv_kernel_size == 4
                 and self.conv1d.bias is None
                 and projected_states_qkvz.is_contiguous()
                 and projected_states_ba.is_contiguous()
-            ):
-                mixed_qkv = (projected_states_qkvz, projected_states_ba)
+            )
+            fused_norm_act = (
+                self._fused_npu_gdn_norm_act() if is_npu_fused_decode else None
+            )
+            if is_npu_fused_decode:
+                if fused_norm_act is not None:
+                    mixed_qkv = (
+                        projected_states_qkvz,
+                        projected_states_ba,
+                        self.norm.weight,
+                        self.norm.eps,
+                        fused_norm_act,
+                    )
+                else:
+                    mixed_qkv = (projected_states_qkvz, projected_states_ba)
                 a = projected_states_ba
                 b = projected_states_ba
             else:
                 mixed_qkv = projected_states_qkvz[:, :qkv_dim].contiguous()
                 b = projected_states_ba[:, :nv_tp].contiguous()
                 a = projected_states_ba[:, nv_tp:].contiguous()
+            # Defer materializing non-contiguous z when fused NPU decode/strided norm will consume it.
             z = (
                 None
-                if use_npu_strided_z
+                if (use_npu_strided_z or fused_norm_act is not None)
                 else projected_states_qkvz[:, qkv_dim:].reshape(
                     projected_states_qkvz.shape[0], -1, self.head_v_dim
                 )
@@ -1149,6 +1186,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     "Fused GDN projection/Conv1D backend must return (core_attn_out, z)"
                 )
             core_attn_out, z = attn_result
+        elif (
+            _is_npu
+            and isinstance(attn_result, tuple)
+            and len(attn_result) == 2
+        ):
+            from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
+                NPU_FUSED_GDN_RMSNORM_SENTINEL,
+            )
+
+            if attn_result[1] == NPU_FUSED_GDN_RMSNORM_SENTINEL:
+                output, _ = self.out_proj(attn_result[0])
+                return output
+            core_attn_out = attn_result
         else:
             core_attn_out = attn_result
 
@@ -1157,25 +1207,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 fused_rmsnorm_gated_strided_z,
             )
 
-            assert fused_rmsnorm_gated_strided_z is not None
             qkv_dim = (self.key_dim * 2 + self.value_dim) // self.attn_tp_size
-            nv_tp = self.num_v_heads // self.attn_tp_size
-            core_attn_out = core_attn_out.reshape(-1, nv_tp, self.head_v_dim)
-            if core_attn_out.shape[0] != projected_states_qkvz.shape[0]:
-                core_attn_out_pad = core_attn_out.new_zeros(
-                    (projected_states_qkvz.shape[0], nv_tp, self.head_v_dim)
+            if (
+                fused_rmsnorm_gated_strided_z is not None
+                and getattr(self.norm, "activation", "silu") in ("silu", "swish")
+            ):
+                nv_tp = self.num_v_heads // self.attn_tp_size
+                core_attn_out = core_attn_out.reshape(-1, nv_tp, self.head_v_dim)
+                if core_attn_out.shape[0] != projected_states_qkvz.shape[0]:
+                    core_attn_out_pad = core_attn_out.new_zeros(
+                        (projected_states_qkvz.shape[0], nv_tp, self.head_v_dim)
+                    )
+                    core_attn_out_pad[: core_attn_out.shape[0]] = core_attn_out
+                    core_attn_out = core_attn_out_pad
+                core_attn_out = fused_rmsnorm_gated_strided_z(
+                    core_attn_out.contiguous(),
+                    projected_states_qkvz,
+                    self.norm.weight,
+                    qkv_dim,
+                    self.norm.eps,
                 )
-                core_attn_out_pad[: core_attn_out.shape[0]] = core_attn_out
-                core_attn_out = core_attn_out_pad
-            core_attn_out = fused_rmsnorm_gated_strided_z(
-                core_attn_out.contiguous(),
-                projected_states_qkvz,
-                self.norm.weight,
-                qkv_dim,
-                self.norm.eps,
+                output, _ = self.out_proj(core_attn_out)
+                return output
+            z = projected_states_qkvz[:, qkv_dim:].reshape(
+                projected_states_qkvz.shape[0], -1, self.head_v_dim
             )
-            output, _ = self.out_proj(core_attn_out)
-            return output
 
         assert z is not None
 

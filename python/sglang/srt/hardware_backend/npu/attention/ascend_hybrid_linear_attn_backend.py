@@ -1,5 +1,6 @@
 import inspect
 import logging
+import os
 from typing import Optional, Union
 
 import torch
@@ -388,6 +389,24 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 track_slots_i64 = mamba_track_indices
                 track_steps_i64 = mamba_steps_to_track
 
+            if not getattr(self, "_logged_fused_gdn_commit_backend", False):
+                self._logged_fused_gdn_commit_backend = True
+                tl_disabled = (
+                    os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
+                    or os.environ.get(
+                        "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0"
+                    )
+                    == "1"
+                )
+                logger.info(
+                    "AscendHybridLinearAttnBackend: fused_gdn_commit active "
+                    "(tilelang_enabled=%s, layers=%d, bs=%d, k_ver=%d, track=%s)",
+                    not tl_disabled,
+                    ssm_states.shape[0],
+                    dst_indices_tensor.shape[0],
+                    ws.rec_k_all.shape[2],
+                    track_slots_i64 is not None,
+                )
             _sgl_fused_gdn_commit(
                 ssm_states,
                 ws.rec_k_all,
