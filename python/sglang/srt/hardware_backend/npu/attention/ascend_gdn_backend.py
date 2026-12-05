@@ -479,6 +479,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 and _tilelang_available()
                 and _can_run_fused_gdn_decode_rmsnorm is not None
                 and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE", "0") != "1"
+                and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0")
+                != "1"
                 and is_npu_arch35()
                 and layer.bias is None
                 and layer.conv_weights.shape[-1] == 4
