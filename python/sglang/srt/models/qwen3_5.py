@@ -1070,7 +1070,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and forward_batch.forward_mode.is_target_verify()
             and envs.SGLANG_NPU_ENABLE_FUSED_GDN_VERIFY.get()
             and self.conv_kernel_size == 4
-            and self.conv1d.bias is None
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
             and projected_states_qkvz.is_contiguous()
@@ -1137,12 +1136,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             is_npu_fused_decode = (
                 forward_batch.forward_mode.is_decode()
                 and self.conv_kernel_size == 4
-                and self.conv1d.bias is None
+                and projected_states_qkvz.is_contiguous()
+                and projected_states_ba.is_contiguous()
+            )
+            is_npu_fused_prefill = (
+                forward_batch.forward_mode.is_prefill()
+                and not forward_batch.forward_mode.is_target_verify()
+                and envs.SGLANG_NPU_ENABLE_FUSED_GDN_PREFILL.get()
                 and projected_states_qkvz.is_contiguous()
                 and projected_states_ba.is_contiguous()
             )
             fused_norm_act = (
-                self._fused_npu_gdn_norm_act() if is_npu_fused_decode else None
+                self._fused_npu_gdn_norm_act()
+                if (is_npu_fused_decode or is_npu_fused_prefill)
+                else None
             )
             if is_npu_fused_decode:
                 if fused_norm_act is not None:
@@ -1158,10 +1165,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 a = projected_states_ba
                 b = projected_states_ba
             else:
-                mixed_qkv = projected_states_qkvz[:, :qkv_dim].contiguous()
+                mixed_qkv_t = projected_states_qkvz[:, :qkv_dim].contiguous()
                 b = projected_states_ba[:, :nv_tp].contiguous()
                 a = projected_states_ba[:, nv_tp:].contiguous()
-            # Defer materializing non-contiguous z when fused NPU decode/strided norm will consume it.
+                if is_npu_fused_prefill and fused_norm_act is not None:
+                    mixed_qkv = (
+                        mixed_qkv_t,
+                        projected_states_qkvz,
+                        self.norm.weight,
+                        self.norm.eps,
+                        fused_norm_act,
+                    )
+                else:
+                    mixed_qkv = mixed_qkv_t
+            # Defer materializing non-contiguous z when fused NPU decode/prefill/strided norm will consume it.
             z = (
                 None
                 if (use_npu_strided_z or fused_norm_act is not None)

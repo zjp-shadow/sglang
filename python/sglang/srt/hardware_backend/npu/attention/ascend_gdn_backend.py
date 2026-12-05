@@ -1,3 +1,4 @@
+import inspect
 import logging
 import os
 from typing import Optional, Tuple, Union
@@ -55,6 +56,26 @@ except ImportError:
     _sgl_fused_gdn_verify_rmsnorm = None
     fused_rmsnorm_gated_strided_z = None
     _tilelang_available = None
+
+try:
+    from sgl_kernel_npu.operators.attention.gdn import (
+        can_run_fused_gdn_prefill as _can_run_fused_gdn_prefill,
+    )
+except ImportError:
+    _can_run_fused_gdn_prefill = None
+
+_DECODE_SUPPORTS_CONV_BIAS = (
+    _can_run_fused_gdn_decode_rmsnorm is not None
+    and "conv_bias" in inspect.signature(_can_run_fused_gdn_decode_rmsnorm).parameters
+)
+_VERIFY_SUPPORTS_CONV_BIAS = (
+    _can_run_fused_gdn_verify_rmsnorm is not None
+    and "conv_bias" in inspect.signature(_can_run_fused_gdn_verify_rmsnorm).parameters
+)
+_PREFILL_SUPPORTS_NORM = (
+    fused_gdn_prefill is not None
+    and "norm_weight" in inspect.signature(fused_gdn_prefill).parameters
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
@@ -183,6 +204,63 @@ def _can_use_fused_conv1d_verify(
         and qkvz.is_contiguous()
         and ba.is_contiguous()
         and conv_states.is_contiguous()
+    )
+
+
+def _can_use_tilelang_gdn_prefill(
+    layer,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    chunk_meta,
+    *,
+    norm_weight: Optional[torch.Tensor] = None,
+    activation: str = "silu",
+    z_source: Optional[torch.Tensor] = None,
+    z_offset: int = 0,
+) -> bool:
+    if (
+        fused_gdn_prefill is None
+        or _can_run_fused_gdn_prefill is None
+        or _tilelang_available is None
+        or not _tilelang_available()
+        or not envs.SGLANG_NPU_ENABLE_FUSED_GDN_PREFILL.get()
+        or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG", "0") == "1"
+        or not is_npu_arch35()
+        or chunk_meta is None
+    ):
+        return False
+    nk = layer.num_k_heads
+    nv = layer.num_v_heads
+    if not (
+        layer.head_k_dim == 128
+        and layer.head_q_dim == 128
+        and layer.head_v_dim == 128
+        and layer.num_q_heads == nk
+        and layer.q_dim == nk * 128
+        and layer.k_dim == nk * 128
+        and layer.v_dim == nv * 128
+        and mixed_qkv.shape[-1] == layer.q_dim + layer.k_dim + layer.v_dim
+    ):
+        return False
+    return _can_run_fused_gdn_prefill(
+        mixed_qkv,
+        a,
+        b,
+        layer.A_log,
+        layer.dt_bias,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        nk,
+        nv,
+        norm_weight=norm_weight,
+        activation=activation,
+        z_source=z_source,
+        z_offset=z_offset,
     )
 
 
@@ -472,9 +550,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
             nv = layer.num_v_heads
             conv_weights_t = self._get_conv_weights_t(layer)
+            tl_decode_kwargs = (
+                {"conv_bias": layer.bias} if _DECODE_SUPPORTS_CONV_BIAS else {}
+            )
             if (
-                norm_weight is not None
-                and fused_gdn_decode_rmsnorm is not None
+                fused_gdn_decode_rmsnorm is not None
                 and _tilelang_available is not None
                 and _tilelang_available()
                 and _can_run_fused_gdn_decode_rmsnorm is not None
@@ -482,9 +562,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0")
                 != "1"
                 and is_npu_arch35()
-                and layer.bias is None
+                and (layer.bias is None or _DECODE_SUPPORTS_CONV_BIAS)
+                and (norm_weight is not None or _DECODE_SUPPORTS_CONV_BIAS)
                 and layer.conv_weights.shape[-1] == 4
-                and conv_states.shape[1] == 3
+                and conv_states.shape[1] >= 3
                 and qkvz.shape[0] == bs
                 and ba.shape[0] == bs
                 and cache_indices.shape[0] == bs
@@ -503,19 +584,23 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     layer.num_k_heads,
                     nv,
                     activation=norm_act,
+                    **tl_decode_kwargs,
                 )
             ):
                 if not getattr(self, "_logged_tl_gdn_decode", False):
                     self._logged_tl_gdn_decode = True
                     logger.info(
                         "AscendGDNBackend: using TileLang fused 3-in-1 GDN Decode "
-                        "(nk=%d, nv=%d, d=%d, activation=%s, dt_bias=%s, norm_w=%s)",
+                        "(nk=%d, nv=%d, d=%d, win=%d, ssm=%s, bias=%s, activation=%s, dt_bias=%s, norm_w=%s)",
                         layer.num_k_heads,
                         nv,
                         layer.head_k_dim,
-                        norm_act,
+                        conv_states.shape[1],
+                        ssm_states.dtype,
+                        layer.bias is not None,
+                        norm_act if norm_weight is not None else None,
                         layer.dt_bias.dtype,
-                        norm_weight.dtype,
+                        norm_weight.dtype if norm_weight is not None else None,
                     )
                 fused_out = fused_gdn_decode_rmsnorm(
                     qkvz,
@@ -532,6 +617,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     scale=layer.head_k_dim**-0.5,
                     norm_eps=norm_eps,
                     activation=norm_act,
+                    **tl_decode_kwargs,
                     impl="tilelang",
                 )
                 self._track_mamba_state_decode(
@@ -541,7 +627,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     cache_indices,
                     layer_id=layer.layer_id,
                 )
-                return (fused_out, NPU_FUSED_GDN_RMSNORM_SENTINEL)
+                if norm_weight is not None:
+                    return (fused_out, NPU_FUSED_GDN_RMSNORM_SENTINEL)
+                return fused_out.view(bs, nv, 128)
             if (
                 fused_conv1d_decode_gating is not None
                 and layer.bias is None
@@ -664,6 +752,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+        prefill_z_source: Optional[torch.Tensor] = None
+        prefill_norm_weight: Optional[torch.Tensor] = None
+        prefill_norm_eps: float = 1e-6
+        prefill_norm_act: str = "silu"
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
@@ -691,6 +783,136 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
                 linear_layer_idx = self.state_layer_indices.get(layer.layer_id)
                 num_linear_layers = len(self.state_layer_indices)
+                conv_weights_t = self._get_conv_weights_t(layer)
+                tl_verify_kwargs = (
+                    {"conv_bias": layer.bias} if _VERIFY_SUPPORTS_CONV_BIAS else {}
+                )
+                if (
+                    linear_layer_idx is not None
+                    and num_linear_layers > 0
+                    and self._fused_verify_ws is not None
+                    and envs.SGLANG_NPU_ENABLE_FUSED_GDN_VERIFY.get()
+                    and is_npu_arch35()
+                    and self.topk <= 1
+                    and batch_size > 0
+                    and _sgl_fused_gdn_verify_rmsnorm is not None
+                    and _can_run_fused_gdn_verify_rmsnorm is not None
+                    and _tilelang_available is not None
+                    and _tilelang_available()
+                    and os.environ.get(
+                        "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0"
+                    )
+                    != "1"
+                    and (layer.bias is None or _VERIFY_SUPPORTS_CONV_BIAS)
+                    and (norm_weight is not None or _VERIFY_SUPPORTS_CONV_BIAS)
+                    and layer.conv_weights.shape[-1] == 4
+                    and layer.num_k_heads == num_heads
+                    and head_k_dim == 128
+                    and head_v_dim == 128
+                    and qkvz.shape[0] == batch_size * draft_token_num
+                    and ba.shape[0] == qkvz.shape[0]
+                    and _can_run_fused_gdn_verify_rmsnorm(
+                        qkvz,
+                        ba,
+                        conv_weights_t,
+                        conv_states,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        norm_weight,
+                        batch_size=batch_size,
+                        k_ver=draft_token_num,
+                        num_k_heads=num_heads,
+                        num_v_heads=num_value_heads,
+                        head_dim=head_k_dim,
+                        query_start_loc=query_start_loc,
+                        activation=norm_act,
+                        **tl_verify_kwargs,
+                    )
+                    and self._fused_verify_ws.ensure_allocated(
+                        num_layers=num_linear_layers,
+                        min_bs=max(batch_size, self._max_graph_bs),
+                        k_ver=draft_token_num,
+                        nk=num_heads,
+                        nv=num_value_heads,
+                        head_dim=head_k_dim,
+                        device=qkvz.device,
+                    )
+                ):
+                    if not getattr(self, "_logged_tl_gdn_verify", False):
+                        self._logged_tl_gdn_verify = True
+                        logger.info(
+                            "AscendGDNBackend: using TileLang fused 3-in-1 GDN Verify+RMSNorm "
+                            "(nk=%d, nv=%d, d=%d, k_ver=%d, ssm=%s, bias=%s, activation=%s, graph=%s)",
+                            num_heads,
+                            num_value_heads,
+                            head_k_dim,
+                            draft_token_num,
+                            ssm_states.dtype,
+                            layer.bias is not None,
+                            norm_act if norm_weight is not None else None,
+                            self.graph_mode,
+                        )
+                    fused_out = _sgl_fused_gdn_verify_rmsnorm(
+                        qkvz,
+                        ba,
+                        conv_weights_t,
+                        conv_states,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        norm_weight,
+                        batch_size=batch_size,
+                        k_ver=draft_token_num,
+                        num_k_heads=num_heads,
+                        num_v_heads=num_value_heads,
+                        head_dim=head_k_dim,
+                        norm_eps=norm_eps,
+                        activation=norm_act,
+                        query_start_loc=query_start_loc,
+                        workspace=self._fused_verify_ws,
+                        linear_layer_idx=linear_layer_idx,
+                        **tl_verify_kwargs,
+                        impl="tilelang",
+                    )[0]
+                    forward_metadata.fused_verify_active = True
+                    if self.graph_mode:
+                        self._captured_fused_verify_keys.add(
+                            (batch_size, draft_token_num)
+                        )
+                    if norm_weight is not None:
+                        if (not self.graph_mode) and fused_out.shape[
+                            0
+                        ] < num_token_padding:
+                            fused_out = torch.cat(
+                                [
+                                    fused_out,
+                                    fused_out.new_zeros(
+                                        num_token_padding - fused_out.shape[0],
+                                        fused_out.shape[1],
+                                    ),
+                                ],
+                                dim=0,
+                            )
+                        return (fused_out, NPU_FUSED_GDN_RMSNORM_SENTINEL)
+                    core_attn_out = fused_out.view(-1, num_value_heads, head_v_dim)
+                    if (not self.graph_mode) and core_attn_out.shape[
+                        0
+                    ] < num_token_padding:
+                        core_attn_out = torch.cat(
+                            [
+                                core_attn_out,
+                                core_attn_out.new_zeros(
+                                    num_token_padding - core_attn_out.shape[0],
+                                    *core_attn_out.shape[1:],
+                                ),
+                            ],
+                            dim=0,
+                        )
+                    return core_attn_out
+
                 if (
                     linear_layer_idx is not None
                     and num_linear_layers > 0
@@ -715,91 +937,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                         device=qkvz.device,
                     )
                 ):
-                    conv_weights_t = self._get_conv_weights_t(layer)
-                    if (
-                        norm_weight is not None
-                        and _sgl_fused_gdn_verify_rmsnorm is not None
-                        and _tilelang_available is not None
-                        and _tilelang_available()
-                        and _can_run_fused_gdn_verify_rmsnorm is not None
-                        and os.environ.get(
-                            "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0"
-                        )
-                        != "1"
-                        and is_npu_arch35()
-                        and _can_run_fused_gdn_verify_rmsnorm(
-                            qkvz,
-                            ba,
-                            conv_weights_t,
-                            conv_states,
-                            layer.A_log,
-                            layer.dt_bias,
-                            ssm_states,
-                            cache_indices,
-                            norm_weight,
-                            batch_size=batch_size,
-                            k_ver=draft_token_num,
-                            num_k_heads=num_heads,
-                            num_v_heads=num_value_heads,
-                            head_dim=head_k_dim,
-                            query_start_loc=query_start_loc,
-                            activation=norm_act,
-                        )
-                    ):
-                        if not getattr(self, "_logged_tl_gdn_verify", False):
-                            self._logged_tl_gdn_verify = True
-                            logger.info(
-                                "AscendGDNBackend: using TileLang fused 3-in-1 GDN Verify+RMSNorm "
-                                "(nk=%d, nv=%d, d=%d, k_ver=%d, activation=%s, graph=%s)",
-                                num_heads,
-                                num_value_heads,
-                                head_k_dim,
-                                draft_token_num,
-                                norm_act,
-                                self.graph_mode,
-                            )
-                        fused_out = _sgl_fused_gdn_verify_rmsnorm(
-                            qkvz,
-                            ba,
-                            conv_weights_t,
-                            conv_states,
-                            layer.A_log,
-                            layer.dt_bias,
-                            ssm_states,
-                            cache_indices,
-                            norm_weight,
-                            batch_size=batch_size,
-                            k_ver=draft_token_num,
-                            num_k_heads=num_heads,
-                            num_v_heads=num_value_heads,
-                            head_dim=head_k_dim,
-                            norm_eps=norm_eps,
-                            activation=norm_act,
-                            query_start_loc=query_start_loc,
-                            workspace=self._fused_verify_ws,
-                            linear_layer_idx=linear_layer_idx,
-                            impl="tilelang",
-                        )[0]
-                        forward_metadata.fused_verify_active = True
-                        if self.graph_mode:
-                            self._captured_fused_verify_keys.add(
-                                (batch_size, draft_token_num)
-                            )
-                        if (not self.graph_mode) and fused_out.shape[
-                            0
-                        ] < num_token_padding:
-                            fused_out = torch.cat(
-                                [
-                                    fused_out,
-                                    fused_out.new_zeros(
-                                        num_token_padding - fused_out.shape[0],
-                                        fused_out.shape[1],
-                                    ),
-                                ],
-                                dim=0,
-                            )
-                        return (fused_out, NPU_FUSED_GDN_RMSNORM_SENTINEL)
-
                     core_attn_out = _sgl_fused_conv1d_gdn_verify(
                         qkvz,
                         ba,
@@ -873,6 +1010,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 run_mode=1,
             )
         else:
+            if isinstance(mixed_qkv, tuple):
+                (
+                    mixed_qkv,
+                    prefill_z_source,
+                    prefill_norm_weight,
+                    prefill_norm_eps,
+                    prefill_norm_act,
+                ) = mixed_qkv
             assert isinstance(mixed_qkv, torch.Tensor)
             has_initial_states = forward_batch.extend_prefix_lens > 0
             if forward_metadata.has_mamba_track_mask:
@@ -996,6 +1141,83 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 )
         else:
             chunk_meta = getattr(self, "_gdn_950pr_chunk_meta", None)
+            qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            tl_norm_weight = (
+                prefill_norm_weight if _PREFILL_SUPPORTS_NORM else None
+            )
+            if _can_use_tilelang_gdn_prefill(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                chunk_meta,
+                norm_weight=tl_norm_weight,
+                activation=prefill_norm_act,
+                z_source=prefill_z_source,
+                z_offset=qkv_dim,
+            ):
+                chunk_indices, chunk_offsets, _, total_valid = chunk_meta
+                if not getattr(self, "_logged_tl_gdn_prefill", False):
+                    self._logged_tl_gdn_prefill = True
+                    logger.info(
+                        "AscendGDNBackend: using TileLang fused GDN Prefill "
+                        "(nk=%d, nv=%d, ssm=%s, fused_norm=%s, activation=%s)",
+                        layer.num_k_heads,
+                        layer.num_v_heads,
+                        ssm_states.dtype,
+                        tl_norm_weight is not None,
+                        prefill_norm_act if tl_norm_weight is not None else None,
+                    )
+                tl_prefill_kwargs = (
+                    {
+                        "norm_weight": tl_norm_weight,
+                        "norm_eps": prefill_norm_eps,
+                        "activation": prefill_norm_act,
+                        "z_source": prefill_z_source,
+                        "z_offset": qkv_dim,
+                    }
+                    if tl_norm_weight is not None
+                    else {}
+                )
+                core_attn_out = fused_gdn_prefill(
+                    mixed_qkv,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    ssm_states,
+                    cache_indices,
+                    query_start_loc,
+                    chunk_indices,
+                    chunk_offsets,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    total_valid_tokens=total_valid,
+                    ckpt_chunk_idx=getattr(self, "_gdn_950pr_ckpt_idx", None),
+                    ckpt_dst_slots=getattr(self, "_gdn_950pr_ckpt_dst", None),
+                    **tl_prefill_kwargs,
+                    impl="tilelang",
+                )
+                if (
+                    forward_metadata.has_mamba_track_mask
+                    and forward_metadata.track_ssm_final_src is not None
+                    and forward_metadata.track_ssm_final_src.numel() > 0
+                ):
+                    ssm_states[forward_metadata.track_ssm_final_dst] = ssm_states[
+                        forward_metadata.track_ssm_final_src
+                    ]
+                if tl_norm_weight is not None:
+                    return (
+                        core_attn_out.view(
+                            mixed_qkv.shape[0], layer.num_v_heads * 128
+                        ),
+                        NPU_FUSED_GDN_RMSNORM_SENTINEL,
+                    )
+                return core_attn_out
+
             if can_use_fused_gdn_prefill_950pr(
                 layer, mixed_qkv, a, b, ssm_states, chunk_meta
             ):
