@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -65,8 +66,17 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_npu_top_k_top_p_renorm_prob = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.sample import (
+            top_k_top_p_renorm_prob as _npu_top_k_top_p_renorm_prob,
+        )
+    except ImportError:
+        _npu_top_k_top_p_renorm_prob = None
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 
@@ -692,18 +702,42 @@ def _apply_joint_top_k_top_p(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     draft_token_num: int,
-    top_k_renorm_prob,
-    top_p_renorm_prob,
+    top_k_renorm_prob_fn,
+    top_p_renorm_prob_fn,
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
+    if (
+        _is_npu
+        and _npu_top_k_top_p_renorm_prob is not None
+        and top_k_renorm_prob_fn is top_k_renorm_prob
+        and top_p_renorm_prob_fn is top_p_renorm_prob
+        and probs.device.type == "npu"
+        and sampling_info.need_top_k_sampling
+        and sampling_info.max_top_k is not None
+        and 1 <= sampling_info.max_top_k <= 2048
+    ):
+        top_ks = torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0)
+        top_ps = (
+            torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0)
+            if sampling_info.need_top_p_sampling
+            else 1.0
+        )
+        probs = _npu_top_k_top_p_renorm_prob(
+            probs,
+            top_ks,
+            top_ps,
+            max_keep=sampling_info.max_top_k,
+        )
+        maybe_detect_nan(probs, "verify: target_probs after joint top_k_top_p_renorm")
+        return probs
     if sampling_info.need_top_p_sampling:
-        probs = top_p_renorm_prob(
+        probs = top_p_renorm_prob_fn(
             probs,
             torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
         )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
     if sampling_info.need_top_k_sampling:
-        probs = top_k_renorm_prob(
+        probs = top_k_renorm_prob_fn(
             probs,
             torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
         )

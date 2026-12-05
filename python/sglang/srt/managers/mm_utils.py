@@ -739,6 +739,11 @@ def prepare_mm_inputs(
             if mm_inputs_list and input_embeds.is_cuda:
                 language_only = get_disagg().language_only
                 stream = torch.cuda.current_stream(input_embeds.device)
+                # On Ascend NPU, Tensor.to("cpu", non_blocking=True) allocates
+                # DMA-pinned host memory via CachingHostAllocator (aclrtMallocHostWithCfg),
+                # which can OOM under host memory pressure and pins host RAM per
+                # cached item. Use regular pageable CPU memory on NPU instead.
+                use_non_blocking = input_embeds.device.type != "npu"
                 offloaded = False
                 for mm_input_obj in mm_inputs_list:
                     for mm_item in mm_input_obj.mm_items:
@@ -749,7 +754,9 @@ def prepare_mm_inputs(
                             # allocator recycles it into the next scheduler allocation while
                             # the encoder read and this copy are still queued here.
                             feature.record_stream(stream)
-                            mm_item.feature = feature.to("cpu", non_blocking=True)
+                            mm_item.feature = feature.to(
+                                "cpu", non_blocking=use_non_blocking
+                            )
                             offloaded = True
                         if language_only:
                             precomputed = mm_item.precomputed_embeddings
@@ -760,10 +767,10 @@ def prepare_mm_inputs(
                             ):
                                 precomputed.record_stream(stream)
                                 mm_item.precomputed_embeddings = precomputed.to(
-                                    "cpu", non_blocking=True
+                                    "cpu", non_blocking=use_non_blocking
                                 )
                                 offloaded = True
-                if offloaded:
+                if offloaded and use_non_blocking:
                     if mm_schedule.host_offload_event is None:
                         mm_schedule.host_offload_event = torch.cuda.Event()
                     mm_schedule.host_offload_event.record(stream)
