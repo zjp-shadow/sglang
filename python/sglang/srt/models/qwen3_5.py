@@ -1139,10 +1139,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 and projected_states_qkvz.is_contiguous()
                 and projected_states_ba.is_contiguous()
             )
+            from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                is_in_prefill_graph_scope,
+            )
+
             is_npu_fused_prefill = (
                 forward_batch.forward_mode.is_prefill()
                 and not forward_batch.forward_mode.is_target_verify()
+                and not is_in_prefill_graph_scope()
                 and envs.SGLANG_NPU_ENABLE_FUSED_GDN_PREFILL.get()
+                and (
+                    forward_batch.global_num_token_non_padded_cpu is None
+                    or forward_batch.global_num_token_non_padded_cpu
+                    == projected_states_qkvz.shape[0]
+                )
                 and projected_states_qkvz.is_contiguous()
                 and projected_states_ba.is_contiguous()
             )
