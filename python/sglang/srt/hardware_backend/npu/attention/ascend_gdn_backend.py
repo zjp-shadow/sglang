@@ -470,22 +470,36 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
     ):
         cache_indices = self.forward_metadata.mamba_cache_indices
-        self.num_accept_tokens = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
-        self.actual_seq_lengths = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
+        dev = cache_indices.device
+        gdn_cache = getattr(self, "_gdn_const_cache", None)
+        if gdn_cache is None:
+            gdn_cache = {}
+            self._gdn_const_cache = gdn_cache
+        ones_key = ("ones", bs, dev)
+        ones_t = gdn_cache.get(ones_key)
+        if ones_t is None:
+            ones_t = torch.ones([bs], dtype=torch.int32, device=dev)
+            if not torch.npu.is_current_stream_capturing():
+                gdn_cache[ones_key] = ones_t
+        self.num_accept_tokens = ones_t
         if forward_mode.is_target_verify():
             seq_len = spec_info.draft_token_num
-            self.actual_seq_lengths = self.actual_seq_lengths * seq_len
-            # indices
-            self.ssm_state_indices = torch.arange(
-                cache_indices.shape[0] * seq_len,
-                dtype=torch.int32,
-                device=cache_indices.device,
-            )
+            v_key = ("verify", bs, cache_indices.shape[0], seq_len, dev)
+            v_pair = gdn_cache.get(v_key)
+            if v_pair is None:
+                v_pair = (
+                    torch.full([bs], seq_len, dtype=torch.int32, device=dev),
+                    torch.arange(
+                        cache_indices.shape[0] * seq_len,
+                        dtype=torch.int32,
+                        device=dev,
+                    ),
+                )
+                if not torch.npu.is_current_stream_capturing():
+                    gdn_cache[v_key] = v_pair
+            self.actual_seq_lengths, self.ssm_state_indices = v_pair
         else:
+            self.actual_seq_lengths = ones_t
             self.ssm_state_indices = cache_indices
         if forward_mode.is_prefill():
             self.actual_seq_lengths = torch.diff(
