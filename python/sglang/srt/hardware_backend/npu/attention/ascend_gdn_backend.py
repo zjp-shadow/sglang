@@ -17,10 +17,8 @@ from sgl_kernel_npu.operators.norm import l2norm_fwd
 try:
     from sgl_kernel_npu.operators.attention.gdn import (
         build_gdn_prefill_chunk_meta,
-        fused_conv1d_decode_gating,
         fused_gdn_decode_rmsnorm,
         fused_gdn_prefill,
-        fused_rmsnorm_gated_strided_z,
     )
     from sgl_kernel_npu.operators.attention.gdn import (
         can_run_fused_gdn_decode_rmsnorm as _can_run_fused_gdn_decode_rmsnorm,
@@ -32,30 +30,47 @@ try:
         create_gdn_verify_workspace as _create_gdn_verify_workspace,
     )
     from sgl_kernel_npu.operators.attention.gdn import (
-        fused_conv1d_gdn_verify as _sgl_fused_conv1d_gdn_verify,
-    )
-    from sgl_kernel_npu.operators.attention.gdn import (
-        fused_gdn_verify as _sgl_fused_gdn_verify,
-    )
-    from sgl_kernel_npu.operators.attention.gdn import (
         fused_gdn_verify_rmsnorm as _sgl_fused_gdn_verify_rmsnorm,
-    )
-    from sgl_kernel_npu.operators.utils.tilelang_utils import (
-        tilelang_available as _tilelang_available,
     )
 except ImportError:
     build_gdn_prefill_chunk_meta = None
     _can_run_fused_gdn_decode_rmsnorm = None
     _can_run_fused_gdn_verify_rmsnorm = None
     _create_gdn_verify_workspace = None
-    fused_conv1d_decode_gating = None
-    _sgl_fused_conv1d_gdn_verify = None
     fused_gdn_decode_rmsnorm = None
     fused_gdn_prefill = None
-    _sgl_fused_gdn_verify = None
     _sgl_fused_gdn_verify_rmsnorm = None
+
+try:
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_conv1d_decode_gating,
+        fused_rmsnorm_gated_strided_z,
+    )
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_conv1d_gdn_verify as _sgl_fused_conv1d_gdn_verify,
+    )
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_gdn_verify as _sgl_fused_gdn_verify,
+    )
+except ImportError:
+    fused_conv1d_decode_gating = None
     fused_rmsnorm_gated_strided_z = None
+    _sgl_fused_conv1d_gdn_verify = None
+    _sgl_fused_gdn_verify = None
+
+try:
+    from sgl_kernel_npu.operators.utils.tilelang_utils import (
+        tilelang_available as _tilelang_available,
+    )
+except ImportError:
     _tilelang_available = None
+
+try:
+    from sgl_kernel_npu.operators.utils.tilelang_utils import (
+        tilelang_npuir_available as _tilelang_npuir_available,
+    )
+except ImportError:
+    _tilelang_npuir_available = None
 
 try:
     from sgl_kernel_npu.operators.attention.gdn import (
@@ -207,6 +222,14 @@ def _can_use_fused_conv1d_verify(
     )
 
 
+
+
+def _has_tilelang_for_current_npu() -> bool:
+    if is_npu_arch35():
+        return _tilelang_available is not None and _tilelang_available()
+    return _tilelang_npuir_available is not None and _tilelang_npuir_available()
+
+
 def _can_use_tilelang_gdn_prefill(
     layer,
     mixed_qkv: torch.Tensor,
@@ -225,11 +248,9 @@ def _can_use_tilelang_gdn_prefill(
     if (
         fused_gdn_prefill is None
         or _can_run_fused_gdn_prefill is None
-        or _tilelang_available is None
-        or not _tilelang_available()
+        or not _has_tilelang_for_current_npu()
         or not envs.SGLANG_NPU_ENABLE_FUSED_GDN_PREFILL.get()
-        or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG", "0") == "1"
-        or not is_npu_arch35()
+        or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG", "0") == "1" 
         or chunk_meta is None
     ):
         return False
@@ -555,13 +576,22 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
             if (
                 fused_gdn_decode_rmsnorm is not None
-                and _tilelang_available is not None
-                and _tilelang_available()
+                and (
+                    (
+                        is_npu_arch35()
+                        and _tilelang_available is not None
+                        and _tilelang_available()
+                    )
+                    or (
+                        not is_npu_arch35()
+                        and _tilelang_npuir_available is not None
+                        and _tilelang_npuir_available()
+                    )
+                )
                 and _can_run_fused_gdn_decode_rmsnorm is not None
                 and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE", "0") != "1"
                 and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0")
-                != "1"
-                and is_npu_arch35()
+                != "1" 
                 and (layer.bias is None or _DECODE_SUPPORTS_CONV_BIAS)
                 and (norm_weight is not None or _DECODE_SUPPORTS_CONV_BIAS)
                 and layer.conv_weights.shape[-1] == 4
@@ -792,13 +822,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     and num_linear_layers > 0
                     and self._fused_verify_ws is not None
                     and envs.SGLANG_NPU_ENABLE_FUSED_GDN_VERIFY.get()
-                    and is_npu_arch35()
+                    and _has_tilelang_for_current_npu()
                     and self.topk <= 1
                     and batch_size > 0
                     and _sgl_fused_gdn_verify_rmsnorm is not None
                     and _can_run_fused_gdn_verify_rmsnorm is not None
-                    and _tilelang_available is not None
-                    and _tilelang_available()
                     and os.environ.get(
                         "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0"
                     )

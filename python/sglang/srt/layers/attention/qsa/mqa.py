@@ -21,15 +21,20 @@ try:
 except ImportError:
     pass
 
-try:
-    import tilelang
-    from tilelang import language as T
-
-    HAS_TILELANG = True
-except ImportError:
+if _is_npu:
     tilelang = None
     T = None
     HAS_TILELANG = False
+else:
+    try:
+        import tilelang
+        from tilelang import language as T
+
+        HAS_TILELANG = True
+    except ImportError:
+        tilelang = None
+        T = None
+        HAS_TILELANG = False
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -155,7 +160,7 @@ def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
     return torch.bfloat16
 
 
-if HAS_TILELANG:
+if HAS_TILELANG and hasattr(tilelang, "PassConfigKey") and hasattr(tilelang.PassConfigKey, "TL_ENABLE_FAST_MATH"):
 
     @tilelang.jit(
         pass_configs={

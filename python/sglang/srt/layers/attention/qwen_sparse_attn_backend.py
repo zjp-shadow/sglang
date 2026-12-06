@@ -1463,9 +1463,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
         # Each request's last row by scatter-max: nonzero() would read its size back
         # (a stream sync); requests with no rows write the trash row.
-        last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
         rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
-        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        if row_to_req.device.type == "npu":
+            # NPU aten::scatter_reduce_("amax") falls back to CPU; row_to_req is
+            # monotonically non-decreasing, so each request has at most one
+            # boundary row. Scatter unique boundary indices into a B+1 buffer
+            # (non-boundary rows write to dummy slot B) with zero sync.
+            num_reqs = metadata.req_pool_indices.numel()
+            if num_rows > 0:
+                is_last = torch.ones(num_rows, dtype=torch.bool, device=row_to_req.device)
+                if num_rows > 1:
+                    is_last[:-1] = row_to_req[:-1] != row_to_req[1:]
+                buf = torch.full((num_reqs + 1,), -1, dtype=torch.long, device=row_to_req.device)
+                dst = torch.where(is_last, row_to_req, num_reqs)
+                buf.scatter_(0, dst, rows)
+                last_row = buf[:num_reqs]
+            else:
+                last_row = torch.full((num_reqs,), -1, dtype=torch.long, device=row_to_req.device)
+        else:
+            last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
+            last_row.scatter_reduce_(0, row_to_req, rows, "amax")
         anchor_rows = last_row.clamp(min=0)
         req_rows = torch.where(
             last_row >= 0, metadata.req_pool_indices.long(), state.trash_row
