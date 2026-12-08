@@ -92,6 +92,20 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
+    if state.device.type == "npu":
+        # On Ascend NPU, Triton 2D strided-width loads/stores (STATE_LEN=9) lower
+        # to scalar gather loops (~1.6 ms at B=32); native ACLNN index_select +
+        # cat + index_copy_ is ~10x faster and preserves slot 0 immutability.
+        old = state.index_select(0, state_indices)
+        conv_input = torch.cat([old, x.unsqueeze(-1)], dim=-1)
+        if x.shape[0]:
+            next_state = torch.where(
+                (state_indices != 0).view(-1, 1, 1),
+                conv_input[:, :, 1:],
+                old,
+            )
+            state.index_copy_(0, state_indices, next_state)
+        return conv_input
     state_len = state.shape[2]
     conv_input = torch.empty(
         (x.shape[0], x.shape[1], state_len + 1),
