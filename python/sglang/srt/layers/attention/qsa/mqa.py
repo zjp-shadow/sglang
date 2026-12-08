@@ -756,7 +756,14 @@ def qsa_mqa_decode(
             raise ValueError("Custom MQA scale is outside the model contract")
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
-        return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+        return qsa_mqa_paged(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            min_scored_len=min_scored_len,
+        )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,

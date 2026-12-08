@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -618,13 +619,16 @@ class QSAIndexer(MultiPlatformOp):
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
     ) -> torch.Tensor:
-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
-        # their scores, and never reads past a row's length.
+        # fast_topk (CUDA k = 512) and NPU qsa_topk both write 0..length-1 for
+        # rows with length <= block_topk without reading logits, and mask cols >= length.
         use_fast_topk = (
             not _is_npu
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
+        )
+        npu_skips_short = (
+            _is_npu and self.block_topk > 0 and not is_batch_invariant_mode_enabled()
         )
         logits = qsa_mqa_decode(
             q,
@@ -632,7 +636,7 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=self.block_topk if (use_fast_topk or npu_skips_short) else 0,
         )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
@@ -749,6 +753,25 @@ class QSAIndexer(MultiPlatformOp):
             ),
         )
 
+    def _project_k_only(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        q_dim = self.index_n_heads * self.index_head_dim
+        weight = getattr(self.index_qk_proj, "weight", None)
+        bias = getattr(self.index_qk_proj, "bias", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and bias is None
+            and weight.ndim == 2
+            and weight.dtype == hidden_states.dtype
+            and weight.shape[0] == q_dim + self.index_kv_heads * self.index_head_dim
+            and weight.shape[1] == hidden_states.shape[-1]
+            and weight.is_contiguous()
+        ):
+            return F.linear(hidden_states, weight[q_dim:]).reshape(
+                -1, self.index_kv_heads, self.index_head_dim
+            )
+        qk, _ = self.index_qk_proj(hidden_states)
+        return qk[:, q_dim:].reshape(-1, self.index_kv_heads, self.index_head_dim)
+
     def _forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -756,6 +779,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        skip_scoring: bool = False,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
@@ -822,6 +846,48 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
+        if skip_scoring:
+            token_k = self._project_k_only(hidden_states)
+            pool = indexer_metadata.token_to_kv_pool
+            state_stored = False
+            if (
+                _is_npu
+                and pool is not None
+                and state_slots is not None
+                and token_k.shape[0] > 0
+                and self._use_fused_prep(token_k.reshape(token_k.shape[0], -1), pool)
+            ):
+                key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+                _npu_qsa_index_q_norm_rope_store(
+                    token_k.reshape(token_k.shape[0], -1),
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self._rope_axis_map(token_k.device),
+                    self.q_layernorm.weight.data,
+                    state_slots[: token_k.shape[0]],
+                    key_state_buffer.view(key_state_buffer.shape[0], -1),
+                    pool.qsa_rope_position_buffer,
+                    0,
+                    self.rotary_emb.rotary_dim,
+                    self.q_layernorm.variance_epsilon,
+                    self.rotary_emb.is_neox_style,
+                    q_heads_padded=0,
+                    out_dtype=pool.qsa_compressed_dtype,
+                )
+                state_stored = True
+            self.update_key_state_and_compress(
+                token_k,
+                logical_positions,
+                positions,
+                indexer_metadata,
+                state_slots=state_slots,
+                state_stored=state_stored,
+            )
+            return torch.empty(
+                (num_valid_tokens, 0),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
         if _is_npu:
             # NPU qsa_mqa_paged consumes exact [R, index_n_heads, head_dim].
             q_heads_padded = None
@@ -862,7 +928,8 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
-                defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                defer_expansion=(q.is_cuda or _is_npu)
+                and indexer_metadata.defer_block_expansion,
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
@@ -891,6 +958,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        skip_scoring: bool = False,
     ) -> torch.Tensor:
         return self._forward_impl(
             hidden_states,
@@ -898,6 +966,7 @@ class QSAIndexer(MultiPlatformOp):
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            skip_scoring=skip_scoring,
         )
 
     def forward_xpu(
@@ -906,9 +975,14 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        skip_scoring: bool = False,
     ) -> torch.Tensor:
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            skip_scoring=skip_scoring,
         )
 
     def forward_npu(
@@ -917,9 +991,14 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        skip_scoring: bool = False,
     ) -> torch.Tensor:
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            skip_scoring=skip_scoring,
         )
 
 
